@@ -3,11 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 import sys
+from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import jianying_project as project_runtime
 from jianying_project import (
     JianyingProject,
     assemble_keep_blocks,
@@ -38,6 +40,17 @@ def content(timeline_id="T1"):
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_running_jianying_is_an_advisory_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = JianyingProject(Path(directory))
+            tasklist = type("TasklistResult", (), {"stdout": "JianYingPro.exe\n", "stderr": ""})()
+            with patch.object(project_runtime.os, "name", "nt"), \
+                    patch.object(project_runtime.subprocess, "run", return_value=tasklist):
+                warning = project._assert_editor_closed()
+            self.assertIsNotNone(warning)
+            self.assertIn("recommended", warning)
+            self.assertIn("jianyingpro.exe", warning.lower())
+
     def test_probe_plaintext_multi_timeline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -85,12 +98,13 @@ class RuntimeTests(unittest.TestCase):
             (root / "draft_content.json").write_bytes(raw)
             (root / "Timelines" / "T1" / "draft_content.json").write_bytes(raw)
             project = JianyingProject(root)
-            project._assert_editor_closed = lambda: None
-            result = project.apply_plan("T1", {
-                "version": 1, "ripple": "all",
-                "keep_blocks": [{"start_us": 0, "end_us": 5_000_000}],
-            })
+            with patch.object(project, "_editor_close_warning", return_value="close recommended"):
+                result = project.apply_plan("T1", {
+                    "version": 1, "ripple": "all",
+                    "keep_blocks": [{"start_us": 0, "end_us": 5_000_000}],
+                })
             self.assertTrue(result["ok"])
+            self.assertEqual(result["warnings"], ["close recommended"])
             self.assertEqual(project.decode(root / "draft_content.json").value["duration"], 5_000_000)
             self.assertTrue(Path(result["backup"]).is_dir())
 

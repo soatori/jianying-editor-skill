@@ -527,14 +527,30 @@ class JianyingProject:
             )
         return matches[0]
 
-    def _assert_editor_closed(self) -> None:
+    def _editor_close_warning(self) -> str | None:
         if os.name != "nt":
-            return
+            return None
         proc = subprocess.run(["tasklist"], capture_output=True, text=True, errors="ignore", check=False)
         lowered = proc.stdout.lower()
         active = [name for name in ("jianyingpro.exe", "jianyingprotray.exe") if name in lowered]
         if active:
-            raise ProjectError("Close Jianying and its tray process before mutation: " + ", ".join(active))
+            return (
+                "Jianying is running ("
+                + ", ".join(active)
+                + "). Closing Jianying and its tray/background process is recommended "
+                "before mutation; continuing may race with Jianying's own save."
+            )
+        return None
+
+    def _assert_editor_closed(self) -> str | None:
+        """Backward-compatible advisory check; it no longer blocks mutation."""
+        return self._editor_close_warning()
+
+    @staticmethod
+    def _attach_warning(result: dict[str, Any], warning: str | None) -> dict[str, Any]:
+        if warning:
+            result.setdefault("warnings", []).append(warning)
+        return result
 
     def _snapshot(self, paths: Iterable[Path]) -> tuple[Path, dict[str, Any]]:
         transaction = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
@@ -608,7 +624,7 @@ class JianyingProject:
         }
 
     def rename_timeline(self, selector: str, name: str) -> dict[str, Any]:
-        self._assert_editor_closed()
+        editor_warning = self._assert_editor_closed()
         if not self.project_index_path or not self.project_index:
             raise ProjectError("This layout has no timeline index to rename")
         entry = self.resolve_timeline(selector)
@@ -626,10 +642,13 @@ class JianyingProject:
         except Exception:
             self._restore_snapshot(backup, manifest)
             raise
-        return {"ok": True, "timeline_id": entry["id"], "old_name": old, "new_name": name, "backup": str(backup)}
+        return self._attach_warning(
+            {"ok": True, "timeline_id": entry["id"], "old_name": old, "new_name": name, "backup": str(backup)},
+            editor_warning,
+        )
 
     def clone_timeline(self, selector: str, name: str, activate: bool = False) -> dict[str, Any]:
-        self._assert_editor_closed()
+        editor_warning = self._assert_editor_closed()
         if not self.project_index_path or not self.project_index:
             raise ProjectError("Timeline cloning requires a multi-timeline index")
         source_entry = self.resolve_timeline(selector)
@@ -693,8 +712,11 @@ class JianyingProject:
             if new_dir.exists():
                 shutil.rmtree(new_dir)
             raise
-        return {"ok": True, "source_timeline_id": source_id, "timeline_id": new_id, "name": name,
-                "activated": activate, "backup": str(backup)}
+        return self._attach_warning(
+            {"ok": True, "source_timeline_id": source_id, "timeline_id": new_id, "name": name,
+             "activated": activate, "backup": str(backup)},
+            editor_warning,
+        )
 
     def apply_plan(self, selector: str, plan: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
         entry = self.resolve_timeline(selector)
@@ -719,13 +741,16 @@ class JianyingProject:
                 "would_change": not _semantic_equal(decoded.value, value),
                 "would_write": [str(path) for path in self.replica_paths(timeline_id)],
             }
-        self._assert_editor_closed()
+        editor_warning = self._assert_editor_closed()
         write = self._write_content(timeline_id, value)
         final = self.validate(timeline_id)
         if not final["ok"]:
             raise ProjectError("Post-write validation failed: " + "; ".join(final["errors"]))
-        return {"ok": True, "timeline_id": timeline_id, "duration_us": value.get("duration", 0),
-                "validation": final, **write}
+        return self._attach_warning(
+            {"ok": True, "timeline_id": timeline_id, "duration_us": value.get("duration", 0),
+             "validation": final, **write},
+            editor_warning,
+        )
 
 
 def _material_ids(materials: Any) -> set[str]:

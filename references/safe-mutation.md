@@ -3,7 +3,7 @@
 ## Preconditions
 
 - Confirm the exact draft and timeline.
-- Close Jianying and its tray/background process before writing.
+- Recommended: close Jianying and its tray/background process before writing. If it remains open, the runtime reports a warning but does not block the mutation; JianYing may race with or overwrite the file change.
 - Probe, inspect, and validate the current project.
 - Reject mutation when the target is ambiguous, decryption is unverified, or structural errors already exist unless repair was explicitly requested.
 
