@@ -53,16 +53,7 @@ python scripts/jianying_project.py stage-media "<draft-path>" --media "<absolute
 
 When an approved packaging plan uses schema `1.2`, treat `source.final_subtitle_reference`, `comparison.remap_status`, group `layout`, and audio candidate/trim fields as execution inputs only. Do not choose semantic groups, templates, coordinates, or sounds in this layer. Resolve `X0/Y0` from the current final subtitle at runtime, require the plan's clone/source-preservation and pre-write-backup gates, then perform the existing probe → backup → clone → apply → decrypt/read-back → replica validation → rollback-report workflow. A missing subtitle reference, blocked/pending remap, ambiguous relative slot, unverified sound candidate, or unresolved leading silence is a stop-for-review condition.
 
-## Packaging-specific safe mutations
-
-Upstream packaging may request two clone-only text operations. The editor executes them; it does not choose which sentences are important.
-
-- `clone_only_disable_covered_originals`: requires explicit authorization, a pre-write backup, per-segment `"visible": false`, unchanged source timeline, read-back of every hidden row, and preview confirmation. Never delete the source or source subtitle track.
-- `same_screen_retrack`: requires the approved group end times, preservation of text/material/style/manual transforms, zero same-track overlap, an explicit upper-track assignment for every moved segment, pre-write backup, and read-back validation.
-
-Both operations must re-decode the current saved timeline immediately before mutation, compare the source hash before/after, validate every replica, and emit a report containing backup path, changed segment IDs, track IDs, visibility flags, and validation results. A stale plan or any manual-edit drift is a stop condition.
-
-## 🚨 重要开发原则 (CRITICAL DEVELOPER RULES)## 🚨 重要开发原则 (CRITICAL DEVELOPER RULES)
+## 🚨 重要开发原则 (CRITICAL DEVELOPER RULES)
 1.  **脚本位置**：**禁止在 Skill 内部目录创建剪辑脚本**。所有的剪辑逻辑实现代码（`.py` 脚本）必须存放在用户当前项目的**根目录**（或子目录，如 `scripts/`），以保持 Skill 库的纯净和可移植性。
 2.  **版本与架构**：
     - **双平台适配**：已全面支持 MacOS (路径探测/录屏) 与 Windows。
