@@ -80,3 +80,13 @@ Verify all:
 - Repeated recursive directory scanning over full workspace
 - Temporary introspection files (`*_dir.txt`, `output.txt`) unless debugging is explicitly requested
 - Multiple style/effect searches before first successful draft generation
+
+## Existing draft snapshot and write preflight
+
+For analysis that needs several fields from one saved timeline, write a versioned observation under workspace `temp/` and reuse it instead of reopening the draft in ad-hoc probes:
+
+```powershell
+python <EDITOR_ROOT>\scripts\jianying_project.py inspect "<draft>" --timeline active --analysis-out "<workspace>\temp\jianying-analysis.json"
+```
+
+The command prints a compact summary and writes the full `jianying_timeline_observation@1` JSON. After a manual save, capture to a new path and use the new fingerprint. Before an authorized write, use `preflight-write` to wait for manual closure; it never terminates Jianying and blocks on timeout or unknown process state. Waveform evidence comes from the rough-cut workflow.

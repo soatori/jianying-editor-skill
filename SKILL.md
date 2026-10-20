@@ -27,9 +27,20 @@ python scripts/jianying_project.py probe "<draft-path>"
 python scripts/jianying_project.py inspect "<draft-path>" --timeline active
 python scripts/jianying_project.py locate "<draft-path>" --timeline active --track-type text --start-us 767000 --tolerance-us 40000
 python scripts/jianying_project.py validate "<draft-path>" --timeline active
+python scripts/jianying_project.py preflight-write "<draft-path>" --timeline active --wait-seconds <N>
 ```
 
+For a read-only analysis pass, capture the selected timeline once instead of reopening `draft_content.json` in ad-hoc probes:
+
+```powershell
+python scripts/jianying_project.py inspect "<draft-path>" --timeline active --analysis-out "<workspace>\temp\jianying-analysis.json"
+```
+
+This writes a `jianying_timeline_observation@1` snapshot and prints a compact JSON summary. Reuse it while `source.primary_sha256` is unchanged; after a manual save, capture to a new path. Keep the output outside the draft and do not overwrite an existing observation. Waveform and timed-transcript evidence remain with `jianying-rough-cut`'s `workflow` output.
+
 安全时间线操作 / 写回（`apply-plan` 默认 dry-run，需 `--apply` 才落盘）：
+
+Before an authorized write, `preflight-write` waits for the user to save and close Jianying and then checks the selected timeline fingerprint. It never terminates the process or writes the draft; timeout or unknown process state returns `blocked`.
 
 ```powershell
 python scripts/jianying_project.py clone-timeline "<draft-path>" --source active --name "rough-cut-copy" --activate
@@ -51,7 +62,11 @@ python scripts/jianying_project.py stage-media "<draft-path>" --media "<absolute
 
 ## Upstream packaging contract
 
-When an approved packaging plan uses schema `1.2`, treat `source.final_subtitle_reference`, `comparison.remap_status`, group `layout`, and audio candidate/trim fields as execution inputs only. Do not choose semantic groups, templates, coordinates, or sounds in this layer. Resolve `X0/Y0` from the current final subtitle at runtime, require the plan's clone/source-preservation and pre-write-backup gates, then perform the existing probe → backup → clone → apply → decrypt/read-back → replica validation → rollback-report workflow. A missing subtitle reference, blocked/pending remap, ambiguous relative slot, unverified sound candidate, or unresolved leading silence is a stop-for-review condition.
+When an approved packaging plan uses schema `2.0`, treat its subtitle reference, remap status, group layout, and audio evidence as execution inputs only. Do not choose semantic groups, templates, coordinates, or sounds in this layer. Use packaging `prepare` followed by the user's approval of the exact prepared hash and `commit`; the editor transaction API owns backup, clone, decrypt/read-back, replica validation, and rollback reporting.
+
+## Execution-round budget
+
+Keep evidence, planning/review, and write/read-back rounds near a soft budget of 50 tool calls. Save the phase, fingerprint, artifact paths, and pending gates before continuing. Keep case intermediates in workspace `temp/` and requested user-facing files in `outputs/`.
 
 ## 🚨 重要开发原则 (CRITICAL DEVELOPER RULES)
 1.  **脚本位置**：**禁止在 Skill 内部目录创建剪辑脚本**。所有的剪辑逻辑实现代码（`.py` 脚本）必须存放在用户当前项目的**根目录**（或子目录，如 `scripts/`），以保持 Skill 库的纯净和可移植性。

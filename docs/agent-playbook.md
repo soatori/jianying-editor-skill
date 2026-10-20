@@ -77,3 +77,7 @@ Use this fixed sequence:
 - Required checks:
   - output file exists.
   - CLI return code and JSON contract are valid.
+
+## Existing draft workflow
+
+For repeated read-only analysis, capture once with `inspect --analysis-out <workspace>\temp\jianying-analysis.json` and reuse the observation while its source fingerprint is unchanged. Use the exact timeline ID returned by `probe`. For packaging, run schema 2.0 `prepare` and proceed to `commit` only after approval of that prepared artifact.

@@ -62,3 +62,7 @@ For scripts supporting `--json`, prefer:
   "data": {}
 }
 ```
+
+## Existing draft workflow
+
+For repeated read-only analysis, use `inspect --analysis-out <workspace>\temp\jianying-analysis.json` once and reuse it while the source fingerprint is unchanged. Before a write, `preflight-write` waits for manual closure and blocks on timeout or unknown process state. Packaging writes use schema 2.0 `prepare` and approved `commit`; the CLI has no `packaging_tool.py apply` command.

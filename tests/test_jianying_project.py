@@ -1,6 +1,9 @@
+import hashlib
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import sys
 from unittest.mock import patch
@@ -315,6 +318,415 @@ def content_with_media(timeline_id="T1"):
             }]
         }],
     }
+
+
+class AnalysisSnapshotTests(unittest.TestCase):
+    @staticmethod
+    def _timeline(timeline_id: str, subtitle: str = "当前字幕") -> dict:
+        value = content_with_media(timeline_id)
+        value["materials"]["texts"][0].update({
+            "content": json.dumps({"text": subtitle, "styles": []}, ensure_ascii=False),
+            "font_size": 10.0,
+        })
+        value["tracks"] = [
+            {"id": "TEXT1", "name": "Subtitle", "type": "text", "segments": [{
+                "id": "SUB1", "material_id": "TXT1",
+                "target_timerange": {"duration": 1_500_000},
+            }]},
+            {"id": "VIDEO1", "name": "Picture", "type": "video", "segments": [{
+                "id": "VID1", "material_id": "M1",
+                "target_timerange": {"start": 1_500_000, "duration": 2_000_000},
+            }]},
+            {"id": "AUDIO1", "name": "Audio", "type": "audio", "segments": [{
+                "id": "AUD1", "material_id": "A1",
+                "target_timerange": {"start": 0, "duration": 3_500_000},
+            }]},
+        ]
+        return value
+
+    @classmethod
+    def _hybrid_draft(cls, root: Path, active: str = "T1", root_timeline: str = "T1") -> dict[str, Path]:
+        timelines = root / "Timelines"
+        paths: dict[str, Path] = {}
+        entries = []
+        for timeline_id in ("T1", "T2"):
+            timeline_dir = timelines / timeline_id
+            timeline_dir.mkdir(parents=True)
+            value = cls._timeline(timeline_id, f"字幕-{timeline_id}")
+            path = timeline_dir / "draft_content.json"
+            path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+            paths[timeline_id] = path
+            entries.append({"id": timeline_id, "name": f"Timeline {timeline_id}"})
+        (timelines / "project.json").write_text(json.dumps({
+            "main_timeline_id": "T1", "timelines": entries,
+        }), encoding="utf-8")
+        (root / "timeline_layout.json").write_text(json.dumps({"activeTimeline": active}), encoding="utf-8")
+        (root / "draft_content.json").write_bytes(paths[root_timeline].read_bytes())
+        return paths
+
+    @staticmethod
+    def _run_cli(draft: Path, output: Path, timeline: str = "active") -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            try:
+                code = project_runtime.main([
+                    "inspect", str(draft), "--timeline", timeline,
+                    "--analysis-out", str(output),
+                ])
+            except SystemExit as exc:
+                code = int(exc.code or 0)
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_inspect_analysis_out_writes_versioned_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            paths = self._hybrid_draft(root)
+            output = Path(directory) / "analysis.json"
+
+            code, stdout, stderr = self._run_cli(root, output, "T1")
+
+            self.assertEqual(code, 0, stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["schema_version"], "jianying_timeline_observation@1")
+            self.assertEqual(snapshot["source"]["timeline_id"], "T1")
+            self.assertEqual(snapshot["source"]["duration_us"], 10_000_000)
+            self.assertEqual(snapshot["source"]["primary_sha256"], "sha256:" + hashlib.sha256(paths["T1"].read_bytes()).hexdigest())
+            self.assertEqual([track["id"] for track in snapshot["tracks"]], ["TEXT1", "VIDEO1", "AUDIO1"])
+            self.assertEqual(snapshot["segments"][0]["target_start_us"], 0)
+            self.assertEqual(snapshot["segments"][0]["text"], "字幕-T1")
+            self.assertEqual(snapshot["subtitle_units"][0]["text"], "字幕-T1")
+            self.assertTrue(any(item["id"] == "M1" and item["bucket"] == "videos" for item in snapshot["materials"]))
+            summary = json.loads(stdout)
+            self.assertEqual(summary["timeline_id"], "T1")
+            self.assertEqual(summary["analysis_out"], str(output))
+
+    def test_inspect_analysis_out_decodes_selected_timeline_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            paths = self._hybrid_draft(root)
+            output = Path(directory) / "analysis.json"
+            project = JianyingProject(root)
+            decode = project.decode
+            decoded_paths: list[Path] = []
+
+            def count_decode(path):
+                decoded_paths.append(Path(path).resolve())
+                return decode(path)
+
+            with patch.object(project_runtime, "JianyingProject", return_value=project), \
+                    patch.object(project, "decode", side_effect=count_decode):
+                code, _, stderr = self._run_cli(root, output, "T2")
+
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(decoded_paths, [paths["T2"].resolve()])
+
+    def test_inspect_analysis_out_preserves_selector_precedence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            self._hybrid_draft(root, active="T2", root_timeline="T1")
+            output = Path(directory) / "analysis.json"
+
+            code, _, stderr = self._run_cli(root, output, "active")
+
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8"))["source"]["timeline_id"], "T2")
+
+    def test_inspect_analysis_out_supports_plain_drafts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            (root / "draft_content.json").write_text(
+                json.dumps(self._timeline("PLAIN"), ensure_ascii=False), encoding="utf-8"
+            )
+            output = Path(directory) / "analysis.json"
+
+            code, _, stderr = self._run_cli(root, output, "active")
+
+            self.assertEqual(code, 0, stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["source"]["timeline_id"], "PLAIN")
+
+    def test_inspect_analysis_out_marks_missing_evidence_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            (root / "draft_content.json").write_text(json.dumps({"id": "EMPTY", "duration": 0}), encoding="utf-8")
+            output = Path(directory) / "analysis.json"
+
+            code, _, stderr = self._run_cli(root, output, "active")
+
+            self.assertEqual(code, 0, stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["evidence_status"]["motion_events"], "unavailable")
+            self.assertEqual(snapshot["evidence_status"]["word_timing"], "unavailable")
+            self.assertEqual(snapshot["evidence_status"]["audio_events"], "unavailable")
+
+    def test_inspect_analysis_out_distinguishes_observed_empty_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            (root / "draft_content.json").write_text(json.dumps({
+                "id": "EMPTY", "duration": 0, "tracks": [], "materials": {},
+            }), encoding="utf-8")
+            output = Path(directory) / "analysis.json"
+
+            code, _, stderr = self._run_cli(root, output, "active")
+
+            self.assertEqual(code, 0, stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["evidence_status"]["audio_events"], "observed_empty")
+
+    def test_inspect_analysis_out_includes_video_material_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            value = self._timeline("VIDEO_AUDIO")
+            value["materials"]["videos"][0]["has_audio"] = True
+            value["tracks"] = [{"id": "VIDEO1", "type": "video", "segments": [{
+                "id": "VID1", "material_id": "M1", "volume": 1.0,
+                "target_timerange": {"duration": 2_000_000},
+            }]}]
+            (root / "draft_content.json").write_text(json.dumps(value), encoding="utf-8")
+            output = Path(directory) / "analysis.json"
+
+            code, _, stderr = self._run_cli(root, output, "VIDEO_AUDIO")
+
+            self.assertEqual(code, 0, stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["evidence_status"]["audio_events"], "available")
+            self.assertEqual(snapshot["audio_events"][0]["material_id"], "M1")
+            self.assertEqual(snapshot["audio_events"][0]["source_type"], "video_material")
+
+    def test_inspect_analysis_out_marks_unknown_video_audio_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            value = self._timeline("VIDEO_AUDIO_UNKNOWN")
+            value["tracks"] = [{"id": "VIDEO1", "type": "video", "segments": [{
+                "id": "VID1", "material_id": "M1",
+                "target_timerange": {"duration": 2_000_000},
+            }]}]
+            (root / "draft_content.json").write_text(json.dumps(value), encoding="utf-8")
+            output = Path(directory) / "analysis.json"
+
+            code, _, stderr = self._run_cli(root, output, "VIDEO_AUDIO_UNKNOWN")
+
+            self.assertEqual(code, 0, stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["evidence_status"]["audio_events"], "unavailable")
+
+    def test_inspect_analysis_out_marks_malformed_audio_track_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            value = self._timeline("MALFORMED_AUDIO")
+            value["tracks"] = [{"id": "AUDIO1", "type": "audio"}]
+            (root / "draft_content.json").write_text(json.dumps(value), encoding="utf-8")
+            output = Path(directory) / "analysis.json"
+
+            code, _, stderr = self._run_cli(root, output, "MALFORMED_AUDIO")
+
+            self.assertEqual(code, 0, stderr)
+            snapshot = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["evidence_status"]["audio_events"], "unavailable")
+
+    def test_inspect_analysis_out_preserves_source_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            paths = self._hybrid_draft(root)
+            before = {path: path.read_bytes() for path in [*paths.values(), root / "draft_content.json"]}
+
+            code, _, stderr = self._run_cli(root, Path(directory) / "analysis.json", "T1")
+
+            self.assertEqual(code, 0, stderr)
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_inspect_analysis_out_rejects_output_inside_draft(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            paths = self._hybrid_draft(root)
+            before = {path: path.read_bytes() for path in [*paths.values(), root / "draft_content.json"]}
+            output = root / "analysis.json"
+
+            code, stdout, _ = self._run_cli(root, output, "T1")
+
+            self.assertEqual(code, 1)
+            self.assertIn("draft", json.loads(stdout)["error"].lower())
+            self.assertFalse(output.exists())
+            self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_inspect_analysis_out_does_not_leave_partial_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            self._hybrid_draft(root)
+            missing_parent = Path(directory) / "missing" / "analysis.json"
+
+            code, stdout, _ = self._run_cli(root, missing_parent, "T1")
+
+            self.assertEqual(code, 1)
+            self.assertFalse(missing_parent.exists())
+            self.assertFalse(list(Path(directory).rglob("*.tmp")))
+            self.assertIn("parent", json.loads(stdout)["error"].lower())
+
+    def test_inspect_analysis_out_preserves_existing_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "draft"
+            root.mkdir()
+            self._hybrid_draft(root)
+            output = Path(directory) / "analysis.json"
+            output.write_text("keep", encoding="utf-8")
+
+            code, stdout, _ = self._run_cli(root, output, "T1")
+
+            self.assertEqual(code, 1)
+            self.assertIn("exists", json.loads(stdout)["error"].lower())
+            self.assertEqual(output.read_text(encoding="utf-8"), "keep")
+
+
+class PreflightWriteTests(unittest.TestCase):
+    def _draft(self, directory: str) -> tuple[Path, dict[str, Path]]:
+        root = Path(directory) / "draft"
+        root.mkdir()
+        return root, AnalysisSnapshotTests._hybrid_draft(root)
+
+    @staticmethod
+    def _run(project: JianyingProject, draft: Path, wait_seconds: int = 0, timeline: str = "T1") -> tuple[int, str]:
+        output, error = io.StringIO(), io.StringIO()
+        with patch.object(project_runtime, "JianyingProject", return_value=project), \
+                redirect_stdout(output), redirect_stderr(error):
+            try:
+                code = project_runtime.main([
+                    "preflight-write", str(draft), "--timeline", timeline,
+                    "--wait-seconds", str(wait_seconds),
+                ])
+            except SystemExit as exc:
+                code = int(exc.code or 0)
+        return code, output.getvalue() + error.getvalue()
+
+    def test_preflight_write_ready_when_editor_is_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, paths = self._draft(directory)
+            project = JianyingProject(root)
+            decode = project.decode
+            decoded: list[Path] = []
+
+            def count_decode(path):
+                decoded.append(Path(path).resolve())
+                return decode(path)
+
+            with patch.object(project, "_editor_process_state", side_effect=["closed", "closed"], create=True), \
+                    patch.object(project, "decode", side_effect=count_decode):
+                code, output = self._run(project, root)
+
+            self.assertEqual(code, 0, output)
+            report = json.loads(output)
+            self.assertEqual(report["status"], "ready")
+            self.assertEqual(report["timeline_id"], "T1")
+            self.assertTrue(report["source_sha256"].startswith("sha256:"))
+            self.assertEqual(decoded, [paths["T1"].resolve()])
+
+    def test_preflight_write_waits_for_manual_editor_exit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = self._draft(directory)
+            project = JianyingProject(root)
+            running = project_runtime.subprocess.CompletedProcess(
+                ["tasklist"], 0, "Image Name\nJianyingPro.exe\n", ""
+            )
+            closed = project_runtime.subprocess.CompletedProcess(
+                ["tasklist"], 0, "Image Name\nNo tasks are running\n", ""
+            )
+            with patch.object(project_runtime.subprocess, "run", side_effect=[running, closed, closed]) as tasklist, \
+                    patch.object(project_runtime.time, "sleep", return_value=None) as sleep:
+                code, output = self._run(project, root, wait_seconds=1)
+
+            self.assertEqual(code, 0, output)
+            self.assertEqual(json.loads(output)["status"], "ready")
+            self.assertEqual(tasklist.call_count, 3)
+            self.assertEqual([call.args[0] for call in tasklist.call_args_list], [["tasklist"]] * 3)
+            sleep.assert_called_once()
+
+    def test_preflight_write_refreshes_active_timeline_after_manual_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, paths = self._draft(directory)
+            project = JianyingProject(root)
+            decode = project.decode
+            decoded: list[Path] = []
+
+            def count_decode(path):
+                decoded.append(Path(path).resolve())
+                return decode(path)
+
+            def switch_active_timeline(_seconds):
+                (root / "timeline_layout.json").write_text(
+                    json.dumps({"activeTimeline": "T2"}), encoding="utf-8"
+                )
+
+            with patch.object(project, "_editor_process_state", side_effect=["running", "closed", "closed"], create=True), \
+                    patch.object(project_runtime.time, "sleep", side_effect=switch_active_timeline), \
+                    patch.object(project, "decode", side_effect=count_decode):
+                code, output = self._run(project, root, wait_seconds=1, timeline="active")
+
+            self.assertEqual(code, 0, output)
+            self.assertEqual(json.loads(output)["timeline_id"], "T2")
+            self.assertEqual(decoded, [paths["T2"].resolve()])
+
+    def test_preflight_write_times_out_while_editor_is_running(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = self._draft(directory)
+            project = JianyingProject(root)
+            with patch.object(project, "_editor_process_state", return_value="running", create=True), \
+                    patch.object(project, "decode") as decode:
+                code, output = self._run(project, root, wait_seconds=0)
+
+            self.assertEqual(code, 1)
+            report = json.loads(output)
+            self.assertEqual(report["status"], "blocked")
+            self.assertIn("save and close", report["error"].lower())
+            decode.assert_not_called()
+
+    def test_preflight_write_blocks_when_process_state_is_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = self._draft(directory)
+            project = JianyingProject(root)
+            with patch.object(project, "_editor_process_state", return_value="unknown", create=True), \
+                    patch.object(project, "decode") as decode:
+                code, output = self._run(project, root, wait_seconds=1)
+
+            self.assertEqual(code, 1)
+            report = json.loads(output)
+            self.assertEqual(report["status"], "blocked")
+            self.assertIn("cannot determine", report["error"].lower())
+            decode.assert_not_called()
+
+    def test_preflight_write_blocks_if_editor_reopens_during_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = self._draft(directory)
+            project = JianyingProject(root)
+            with patch.object(project, "_editor_process_state", side_effect=["closed", "running"], create=True):
+                code, output = self._run(project, root)
+
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(output)["status"], "blocked")
+
+    def test_preflight_write_blocks_when_tasklist_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, _ = self._draft(directory)
+            project = JianyingProject(root)
+            failed = project_runtime.subprocess.CompletedProcess(["tasklist"], 1, "", "denied")
+            with patch.object(project_runtime.subprocess, "run", return_value=failed) as run, \
+                    patch.object(project, "decode") as decode:
+                code, output = self._run(project, root)
+
+            self.assertEqual(code, 1)
+            self.assertIn("cannot determine", json.loads(output)["error"].lower())
+            self.assertEqual(run.call_args.args[0], ["tasklist"])
+            decode.assert_not_called()
 
 
 class LocalMaterialIdTests(unittest.TestCase):

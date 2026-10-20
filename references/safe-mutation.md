@@ -4,6 +4,7 @@
 
 - Confirm the exact draft and timeline.
 - Recommended: close Jianying and its tray/background process before writing. If it remains open, the runtime reports a warning but does not block the mutation; JianYing may race with or overwrite the file change.
+- Before an authorized transaction, `jianying_project.py preflight-write <draft> --timeline <id> --wait-seconds <N>` waits for manual closure and records the current timeline fingerprint. It never terminates Jianying. A timeout or unknown process state blocks preflight; it does not replace the transaction's stale-source checks.
 - Probe, inspect, and validate the current project.
 - Reject mutation when the target is ambiguous, decryption is unverified, or structural errors already exist unless repair was explicitly requested.
 

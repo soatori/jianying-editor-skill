@@ -40,6 +40,7 @@ class DecodedFile:
     path: Path
     value: dict[str, Any]
     encoding: str
+    sha256: str = ""
 
 
 def _json_file(path: Path) -> dict[str, Any] | None:
@@ -98,19 +99,33 @@ def _semantic_equal(left: Any, right: Any) -> bool:
 
 
 def _text_from_value(value: Any) -> str:
-    """Collect likely visible text without making a schema-specific assumption."""
+    """Collect likely visible text without making a schema-specific assumption.
+
+    Jianying text materials keep the visible string inside a JSON blob in
+    ``content`` (``{"text": "...", "styles": [...]}``), so a JSON-looking string
+    is unwrapped once instead of being echoed back verbatim.
+    """
     if isinstance(value, str):
-        return value.strip()
+        text = value.strip()
+        if text.startswith("{") and '"text"' in text:
+            try:
+                inner = _text_from_value(json.loads(text))
+            except (ValueError, TypeError):
+                return text
+            return inner or text
+        return text
     if isinstance(value, list):
         return " ".join(item for item in (_text_from_value(v) for v in value) if item)
     if isinstance(value, dict):
-        preferred = []
+        # First match wins: ``content`` holds the live display string while
+        # ``recognize_text`` keeps the pre-edit ASR copy, so joining them would
+        # duplicate text whenever the two disagree.
         for key in ("text", "content", "base_content", "recognize_text", "text_content"):
             item = value.get(key)
             if isinstance(item, str) and item.strip():
-                preferred.append(item.strip())
-        if preferred:
-            return " ".join(dict.fromkeys(preferred))
+                resolved = _text_from_value(item)
+                if resolved:
+                    return resolved
         return ""
     return ""
 
@@ -123,12 +138,15 @@ class JianyingProject:
         self.dll_path = dll_path
         self._crypto: JyDraftCrypto | None = None
         self.timelines_dir = self.root / "Timelines"
+        self.layout_path = self.root / "timeline_layout.json"
+        self._refresh_metadata()
+
+    def _refresh_metadata(self) -> None:
         self.project_index_path = next(
             (p for p in (self.timelines_dir / "project.json", self.root / "project.json") if p.is_file()),
             None,
         )
         self.project_index = _json_file(self.project_index_path) if self.project_index_path else None
-        self.layout_path = self.root / "timeline_layout.json"
         self.layout_data = _json_file(self.layout_path)
 
     @property
@@ -141,12 +159,12 @@ class JianyingProject:
         data = path.read_bytes()
         plain = parse_plain_json(data)
         if plain is not None:
-            return DecodedFile(path, plain, "plaintext")
+            return DecodedFile(path, plain, "plaintext", _sha256(data))
         try:
             value = self.crypto.decrypt_json(data)
         except Exception as exc:
             raise ProjectError(f"Cannot parse or decrypt {path}: {exc}") from exc
-        return DecodedFile(path, value, "jianying-dll")
+        return DecodedFile(path, value, "jianying-dll", _sha256(data))
 
     def timeline_entries(self) -> list[dict[str, Any]]:
         if self.project_index and isinstance(self.project_index.get("timelines"), list):
@@ -386,15 +404,266 @@ class JianyingProject:
             "material_counts": material_counts,
         }
 
+    def analysis_snapshot(self, selector: str) -> dict[str, Any]:
+        """Return one versioned, read-only observation for downstream analysis."""
+        root_content = self.root / "draft_content.json"
+        if not self.project_index and root_content.is_file():
+            decoded = self.decode(root_content)
+            timeline_id = str(decoded.value.get("id") or "legacy-root")
+            entry = {"id": timeline_id, "name": self.root.name}
+            if selector not in {"active", timeline_id, self.root.name}:
+                raise ProjectError(f"Timeline selector must match the legacy draft: {selector!r}")
+        else:
+            if selector == "active" and self.project_index:
+                known = {str(item.get("id")) for item in self.timeline_entries() if item.get("id")}
+                if self.layout_data:
+                    for key in ("activeTimeline", "active_timeline_id", "timeline_id"):
+                        value = self.layout_data.get(key)
+                        if isinstance(value, str) and value in known:
+                            selector = value
+                            break
+            entry = self.resolve_timeline(selector)
+            timeline_id = str(entry["id"])
+            timeline_path = self.timelines_dir / timeline_id / "draft_content.json"
+            if timeline_path.is_file():
+                decoded = self.decode(timeline_path)
+            elif root_content.is_file():
+                decoded = self.decode(root_content)
+                content_id = str(decoded.value.get("id") or "")
+                if content_id != timeline_id and not (not content_id and timeline_id == "legacy-root"):
+                    raise ProjectError(f"Root draft does not contain timeline {timeline_id!r}")
+            else:
+                raise ProjectError(f"Timeline content is missing for {timeline_id!r}")
+
+        value = decoded.value
+        material_buckets = value.get("materials")
+        material_buckets = material_buckets if isinstance(material_buckets, dict) else None
+        material_index = self._material_index(material_buckets)
+        materials: list[dict[str, Any]] = []
+        if material_buckets is not None:
+            for bucket, records in material_buckets.items():
+                if not isinstance(records, list):
+                    continue
+                for material in records:
+                    if isinstance(material, dict):
+                        row = copy.deepcopy(material)
+                        row.setdefault("bucket", str(bucket))
+                        materials.append(row)
+
+        tracks: list[dict[str, Any]] = []
+        segments: list[dict[str, Any]] = []
+        subtitle_units: list[dict[str, Any]] = []
+        audio_events: list[dict[str, Any]] = []
+        motion_events: list[dict[str, Any]] = []
+        words_available = False
+        raw_tracks = value.get("tracks")
+        tracks_available = isinstance(raw_tracks, list)
+        audio_evidence_complete = tracks_available
+        for track_order, track in enumerate(raw_tracks if tracks_available else []):
+            if not isinstance(track, dict):
+                audio_evidence_complete = False
+                continue
+            track_row = {
+                key: copy.deepcopy(track[key])
+                for key in ("id", "name", "type", "role", "layer_role", "semantic_role", "render_index", "track_render_index")
+                if key in track
+            }
+            track_row["order"] = track_order
+            track_row["segments"] = []
+            raw_segments = track.get("segments")
+            audio_source_track = track.get("type") in {"audio", "sound", "video"}
+            if audio_source_track and not isinstance(raw_segments, list):
+                audio_evidence_complete = False
+            for segment in raw_segments if isinstance(raw_segments, list) else []:
+                if not isinstance(segment, dict):
+                    if audio_source_track:
+                        audio_evidence_complete = False
+                    continue
+                row = self._segment_summary(segment, material_index)
+                row.update({"track_id": track.get("id"), "track_order": track_order})
+                for key in ("track_render_index", "extra_material_refs", "common_keyframes", "words", "motion_family", "motion", "animation"):
+                    if key in segment:
+                        row[key] = copy.deepcopy(segment[key])
+                track_row["segments"].append(row)
+                segments.append(row)
+
+                material = material_index.get(str(segment.get("material_id") or ""), {})
+                text = row.get("text")
+                if isinstance(text, str) and text and track.get("type") == "text":
+                    subtitle = {
+                        "unit_id": str(segment.get("id") or ""),
+                        "segment_id": segment.get("id"),
+                        "track_id": track.get("id"),
+                        "text": text,
+                        "start_us": row["target_start_us"],
+                        "duration_us": row["target_duration_us"],
+                    }
+                    if segment.get("visible") is False:
+                        subtitle["visible"] = False
+                    subtitle_units.append(subtitle)
+                words_available = words_available or isinstance(segment.get("words"), list) or isinstance(material.get("words"), list)
+
+                declared_motion = next((
+                    source.get(key)
+                    for source in (segment, material)
+                    for key in ("motion_family", "motion", "animation")
+                    if isinstance(source.get(key), str) and source.get(key).strip()
+                ), None)
+                if declared_motion:
+                    motion_events.append({
+                        "id": str(segment.get("id") or f"motion-{len(motion_events) + 1}"),
+                        "start_us": row["target_start_us"],
+                        "duration_us": row["target_duration_us"],
+                        "motion_family": declared_motion,
+                    })
+
+                video_audio = track.get("type") == "video" and material.get("has_audio") is True
+                if track.get("type") == "video" and not isinstance(material.get("has_audio"), bool):
+                    audio_evidence_complete = False
+                if track.get("type") in {"audio", "sound"} or video_audio:
+                    event = {
+                        "id": str(segment.get("id") or f"audio-{len(audio_events) + 1}"),
+                        "track_id": track.get("id"),
+                        "material_id": segment.get("material_id"),
+                        "start_us": row["target_start_us"],
+                        "duration_us": row["target_duration_us"],
+                    }
+                    if video_audio:
+                        event["source_type"] = "video_material"
+                    role = next((
+                        source.get(key)
+                        for source in (segment, track, material)
+                        for key in ("role", "event_type", "kind", "track_role")
+                        if isinstance(source.get(key), str) and source.get(key).strip()
+                    ), None)
+                    if role:
+                        event["role"] = role
+                    if row.get("media_path"):
+                        event["path"] = row["media_path"]
+                    audio_events.append(event)
+
+            tracks.append(track_row)
+
+        font_rows = [material for material in materials if material.get("bucket") == "fonts"]
+        font_rows.extend([
+            {
+                key: material[key]
+                for key in ("id", "font_id", "font_name", "font_path", "path")
+                if key in material
+            }
+            for material in materials
+            if any(key in material for key in ("font_id", "font_name", "font_path"))
+        ])
+        templates = [
+            material for material in materials
+            if material.get("bucket") in {"templates", "text_templates", "template_materials"}
+        ]
+        evidence_status = {
+            "timeline": "available",
+            "segments": "available" if tracks_available else "unavailable",
+            "materials": "available" if material_buckets else ("observed_empty" if material_buckets is not None else "unavailable"),
+            "subtitle_units": "available" if subtitle_units else ("observed_empty" if tracks_available else "unavailable"),
+            "templates": "available" if templates else "unavailable",
+            "fonts": "available" if font_rows else "unavailable",
+            "motion_events": "available" if motion_events else "unavailable",
+            "audio_events": (
+                "available" if audio_events else "observed_empty"
+            ) if audio_evidence_complete else "unavailable",
+            "word_timing": "available" if words_available else "unavailable",
+        }
+        return {
+            "schema_version": "jianying_timeline_observation@1",
+            "source": {
+                "timeline_id": timeline_id,
+                "name": entry.get("name"),
+                "duration_us": int(value.get("duration", 0) or 0),
+                "primary_sha256": "sha256:" + decoded.sha256,
+                "encoding": decoded.encoding,
+            },
+            "tracks": tracks,
+            "segments": segments,
+            "subtitle_units": subtitle_units,
+            "materials": materials,
+            "templates": templates,
+            "fonts": font_rows,
+            "motion_events": motion_events,
+            "audio_events": audio_events,
+            "evidence_status": evidence_status,
+        }
+
+    def preflight_write(self, selector: str, wait_seconds: int) -> dict[str, Any]:
+        if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int) or wait_seconds < 0:
+            return {"ok": False, "status": "blocked", "error": "--wait-seconds must be a non-negative integer"}
+        started = time.monotonic()
+        deadline = started + wait_seconds
+        while True:
+            state = self._editor_process_state()
+            if state == "unknown":
+                return {"ok": False, "status": "blocked", "error": "cannot determine whether Jianying is closed on this platform"}
+            if state == "closed":
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"ok": False, "status": "blocked", "error": "Jianying is still running; save and close it manually, then rerun preflight-write"}
+            time.sleep(min(0.5, remaining))
+
+        try:
+            self._refresh_metadata()
+            snapshot = self.analysis_snapshot(selector)
+        except (OSError, ProjectError, ValueError) as exc:
+            return {"ok": False, "status": "blocked", "error": str(exc)}
+        state = self._editor_process_state()
+        if state != "closed":
+            error = "Jianying reopened during preflight; save and close it manually before continuing" if state == "running" else "Jianying process state became unknown during preflight"
+            return {"ok": False, "status": "blocked", "error": error}
+        source = snapshot["source"]
+        return {
+            "ok": True,
+            "status": "ready",
+            "timeline_id": source["timeline_id"],
+            "source_sha256": source["primary_sha256"],
+            "duration_us": source["duration_us"],
+            "waited_seconds": round(time.monotonic() - started, 3),
+            "next_step": "Continue with prepare/commit; those steps still recheck the current source.",
+        }
+
     @staticmethod
-    def _segment_summary(segment: dict[str, Any]) -> dict[str, Any]:
+    def _material_index(materials: Any) -> dict[str, dict[str, Any]]:
+        """One-pass ``material_id -> material`` map across every bucket."""
+        index: dict[str, dict[str, Any]] = {}
+        if not isinstance(materials, dict):
+            return index
+        for bucket in materials.values():
+            if not isinstance(bucket, list):
+                continue
+            for item in bucket:
+                if isinstance(item, dict) and item.get("id") is not None:
+                    index.setdefault(str(item["id"]), item)
+        return index
+
+    @staticmethod
+    def _segment_summary(segment: dict[str, Any], material_index: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Timing plus the human-readable payload, so callers never re-decode the draft."""
         target = segment.get("target_timerange") or {}
         source = segment.get("source_timerange") or {}
-        return {
+        summary: dict[str, Any] = {
             "id": segment.get("id"), "material_id": segment.get("material_id"),
             "target_start_us": _start(target), "target_duration_us": _duration(target),
             "source_start_us": _start(source), "source_duration_us": _duration(source),
         }
+        material = (material_index or {}).get(str(segment.get("material_id") or ""))
+        text = _text_from_value(segment) or _text_from_value(material)
+        if text:
+            summary["text"] = " ".join(text.split())
+        if isinstance(material, dict):
+            path = material.get("path")
+            if isinstance(path, str) and path:
+                summary["media_path"] = path
+            if material.get("font_size") is not None:
+                summary["font_size"] = material.get("font_size")
+        if segment.get("visible") is False:
+            summary["visible"] = False
+        return summary
 
     def validate(self, selector: str) -> dict[str, Any]:
         entry = self.resolve_timeline(selector)
@@ -526,6 +795,23 @@ class JianyingProject:
                 f"Locator did not resolve uniquely ({len(matches)} matches): {locator}"
             )
         return matches[0]
+
+    def _editor_process_state(self) -> str:
+        """Return running/closed only when this platform can prove the process state."""
+        if os.name != "nt":
+            return "unknown"
+        try:
+            proc = subprocess.run(
+                ["tasklist"], capture_output=True, text=True, errors="ignore", check=False, timeout=5
+            )
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return "unknown"
+        lowered = proc.stdout.lower()
+        if any(name in lowered for name in ("jianyingpro.exe", "jianyingprotray.exe")):
+            return "running"
+        return "closed"
 
     def _editor_close_warning(self) -> str | None:
         if os.name != "nt":
@@ -953,6 +1239,39 @@ def _print(value: Any) -> None:
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def _write_analysis_snapshot(draft: str, output: str, snapshot: dict[str, Any]) -> dict[str, Any]:
+    draft_root = Path(draft).expanduser().resolve()
+    destination = Path(output).expanduser().resolve()
+    if destination == draft_root or draft_root in destination.parents:
+        raise ValueError("analysis output must be outside the draft root")
+    if destination.exists():
+        raise FileExistsError(f"analysis output already exists: {destination}")
+    if not destination.parent.is_dir():
+        raise FileNotFoundError(f"analysis output parent directory does not exist: {destination.parent}")
+
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=str(destination.parent)
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(snapshot, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Publish the complete file without replacing an existing observation.
+        os.link(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    return {
+        "ok": True,
+        "timeline_id": snapshot["source"]["timeline_id"],
+        "source_sha256": snapshot["source"]["primary_sha256"],
+        "analysis_out": str(destination),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", help="Exact videoeditor.dll path for encrypted projects")
@@ -964,6 +1283,11 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--timeline", default="active")
         if name == "inspect":
             command.add_argument("--no-segments", action="store_true")
+            command.add_argument("--analysis-out", help="write a versioned analysis snapshot outside the draft")
+    preflight = sub.add_parser("preflight-write", help="wait for manual editor closure and fingerprint the target timeline")
+    preflight.add_argument("draft")
+    preflight.add_argument("--timeline", default="active")
+    preflight.add_argument("--wait-seconds", type=int, required=True)
     clone = sub.add_parser("clone-timeline")
     clone.add_argument("draft"); clone.add_argument("--source", default="active")
     clone.add_argument("--name", required=True); clone.add_argument("--activate", action="store_true")
@@ -1010,7 +1334,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "probe":
         result = project.probe()
     elif args.command == "inspect":
-        result = project.inspect(args.timeline, include_segments=not args.no_segments)
+        if args.analysis_out:
+            try:
+                if args.no_segments:
+                    raise ProjectError("--analysis-out requires segments; remove --no-segments")
+                snapshot = project.analysis_snapshot(args.timeline)
+                result = _write_analysis_snapshot(args.draft, args.analysis_out, snapshot)
+            except (OSError, ProjectError, ValueError) as exc:
+                result = {"ok": False, "error": str(exc)}
+        else:
+            result = project.inspect(args.timeline, include_segments=not args.no_segments)
+    elif args.command == "preflight-write":
+        result = project.preflight_write(args.timeline, args.wait_seconds)
     elif args.command == "validate":
         result = project.validate(args.timeline)
     elif args.command == "clone-timeline":
