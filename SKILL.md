@@ -1,225 +1,74 @@
 ---
-name: jianying-editor
-description: 剪映 (JianYing) AI自动化剪辑的高级封装 API (JyWrapper)，提供开箱即用的 Python 接口，支持录屏、素材导入、字幕生成、Web 动效合成及项目导出。全面适配 MacOS (Apple Silicon/Intel) 与 Windows，支持 v5.9+ (draft_info.json) 架构、工程自修复、智能配音字幕及录屏变焦。除“从零生成草稿”外，还包含对已存在草稿的操作层：用 scripts/jianying_project.py + jy_draft_crypto.py 探测/解密/校验/克隆时间线/按批准计划安全写回/回滚已存在的明文或加密草稿（含 v6+/v11.x 由 videoeditor.dll 加密的 hybrid Timelines/ 布局）。触发词补充：draft_content.json、decrypt、encrypted draft、多时间线、安全写回、apply-plan、clone-timeline、rollback、replica、字幕对齐计划应用。
+name: jianying-editor-skill
+description: 剪映 Pro（Windows）统一底层草稿读写与工具引擎：加密/明文草稿探测、解码、克隆、方案 A 根镜像事务写盘、守卫检查、媒体暂存、段构造、裁剪重排（keep-blocks）、转场挂载、音效审计、进刀起点探测与无字封面抽取。供上层视频生产技能调用，不直接决定具体视频类型的业务剪辑与包装规范。
 ---
 
-# JianYing Editor Skill
+# JianYing Editor Skill（统一底层引擎）
 
-Use this skill when the user wants to automate video editing, generate drafts, or manipulate media assets in JianYing Pro.
+本 Skill 是所有剪映 Pro 草稿操作的**唯一底层引擎**，负责加密兼容（依赖 `jianying-decrypt`）、安全事务写盘、基础段构造与只读审计工具。具体视频业务流程由 `jianying-cut` 等上层技能路由调用本引擎。
 
-Agent execution playbook: [docs/agent-playbook.md](docs/agent-playbook.md)
-Minimal command SOP: [docs/minimal-command-sop.md](docs/minimal-command-sop.md)
-Natural language usage guide: [usage.md](usage.md)
-Draft inspector CLI:
-`python <SKILL_ROOT>/scripts/draft_inspector.py list --limit 20`
-`python <SKILL_ROOT>/scripts/draft_inspector.py summary --name "DraftName"`
-`python <SKILL_ROOT>/scripts/draft_inspector.py show --name "DraftName" --kind content --json`
-For generic editing requests, always follow the "Quick Edit Runtime Template" and "Acceptance Checklist" in that playbook.
+## 0. 全局工程铁律
 
-## 🔐 操作已存在的草稿（含加密草稿）/ Project-operations layer
+1. **编码与单位**：运行 Python 一律设 `PYTHONUTF8=1`；草稿时间单位全为**微秒（µs）**（`1s = 1_000_000`）。
+2. **写盘守卫口径（全链路统一）**：
+   - 草稿根存在 `.locked`（剪映正打开该草稿）→ **一律阻断写入并询问用户**关闭草稿后重试（`allow_running=True` 也不能放行）。
+   - 仅 `JianyingPro.exe` 进程在运行（无 `.locked`）→ **不阻断**（软件运行时不一定打开该草稿），`check_write_guard()` 返回警告 `note` 记录到结果/报告并继续，**交付时固定提示用户：写盘后必须重开剪映刷新，重开前勿在旧会话保存**。
+3. **写盘流程**：**dry-run / 只读探测 → 校验通过 (`validate_content` `ok=True` 且 `errors=[]`) → 事务落盘（单条时间线写回用 `write_content`，批量/多时间线改写用 `write_with_snapshot`） → 独立重新 `decode` 磁盘复核**。严禁绕过 `JianyingProject` 直接 `open().write()` 写草稿。
+4. **新建/克隆草稿收尾检查**：`draft_meta_info.json` 须为密文（`JyProject.save(encrypt_meta=True)` 默认开启）；`hybrid` 布局下 `Timelines/project.json.bak` 与 `project.json` 字节一致；草稿根无 `.locked`。
 
-上面的 `JyWrapper`/`JyProject` 是**从零生成草稿**的产品层。要在**已存在的草稿**（尤其是被剪映运行时用 `videoeditor.dll` 加密成 hybrid `Timelines/` 布局的 v6+/v11.x 草稿）上做**只读探测**或**安全改动**，用操作层：`scripts/jianying_project.py`（解密后端 `scripts/jy_draft_crypto.py`，媒体暂存 `scripts/media_stage.py`）。二者互不替代：建片/配音/导出走产品层，改现存工程走操作层。
+---
 
-只读命令：
+## 1. 核心脚本清单（全部位于 `scripts/`）
 
-```powershell
-python scripts/jianying_project.py probe "<draft-path>"
-python scripts/jianying_project.py inspect "<draft-path>" --timeline active
-python scripts/jianying_project.py locate "<draft-path>" --timeline active --track-type text --start-us 767000 --tolerance-us 40000
-python scripts/jianying_project.py validate "<draft-path>" --timeline active
-python scripts/jianying_project.py preflight-write "<draft-path>" --timeline active --wait-seconds <N>
-```
+| 脚本 | 职责 | 关键接口 / CLI |
+|---|---|---|
+| `jianying_project.py` | 唯一草稿事务 I/O（兼容 `hybrid` 多时间线与 `legacy_single`）、方案 A 根镜像同步、写前备份与回滚 | `JianyingProject` (`probe`/`inspect`/`validate` CLI；`timeline_entries`, `resolve_timeline`, `decode`, `clone_timeline`, `write_content`, `check_write_guard`, `validate_content`) |
+| `media_stage.py` | 本地素材 MD5 原子暂存到 `<draft>/materials/` | `stage_local_asset(draft_root, src) -> str` |
+| `jy_ops.py` | 通用段构造、标题跨轨克隆、样式区间同步、转场挂载、裁剪重排、静音检测、快照双保险与无字封面抽帧 | `probe` / `silence` / `cover` / `keep-blocks` CLI；Python API 见 §2 |
+| `sfx_audit.py` | 只读音效审计（同屏重合、预设超次、相邻同声 / A-B-A、音量与材质完整度） | `python scripts/sfx_audit.py --draft "<草稿目录>"` 或 `--input cues.json` |
+| `find_cut_start.py` | 加工/成品素材早中晚抽帧拼对照图与运动量曲线，辅助人工定 `source_timerange.start` | `python scripts/find_cut_start.py "<视频>" --out "<输出目录>" [--motion-curve]` |
+| `jy_wrapper.py` | 基于 `pyJianYingDraft` 从零新建草稿的便捷封装（不用于改写已存在加密多时间线） | `JyProject`, `check`, `list-drafts`, `list-assets`, `create`, `export-srt` |
 
-For a read-only analysis pass, capture the selected timeline once instead of reopening `draft_content.json` in ad-hoc probes:
+---
 
-```powershell
-python scripts/jianying_project.py inspect "<draft-path>" --timeline active --analysis-out "<workspace>\temp\jianying-analysis.json"
-```
+## 2. 常用 Python API 速查
 
-This writes a `jianying_timeline_observation@1` snapshot and prints a compact JSON summary. Reuse it while `source.primary_sha256` is unchanged; after a manual save, capture to a new path. Keep the output outside the draft and do not overwrite an existing observation. Waveform and timed-transcript evidence remain with `jianying-rough-cut`'s `workflow` output.
-
-安全时间线操作 / 写回（`apply-plan` 默认 dry-run，需 `--apply` 才落盘）：
-
-Before an authorized write, `preflight-write` waits for the user to save and close Jianying and then checks the selected timeline fingerprint. It never terminates the process or writes the draft; timeout or unknown process state returns `blocked`.
-
-```powershell
-python scripts/jianying_project.py clone-timeline "<draft-path>" --source active --name "rough-cut-copy" --activate
-python scripts/jianying_project.py rename-timeline "<draft-path>" --timeline "<id-or-name>" --name "new-name"
-python scripts/jianying_project.py apply-plan "<draft-path>" --timeline "<id-or-name>" --plan "decision-plan.json"
-python scripts/jianying_project.py apply-plan "<draft-path>" --timeline "<id-or-name>" --plan "decision-plan.json" --apply
-python scripts/jianying_project.py stage-media "<draft-path>" --media "<absolute-media-path>"
-```
-
-要点（详见下方 references）：
-- 明文 vs 加密**按文件内容判定**，不信版本号；解密直接调用本机已装剪映的 `videoeditor.dll` 导出，不猜测密码；加密前强制解密回读做往返校验。
-- 写回是**事务**：从观测文件发现 `ReplicaManifest`（勿假设固定 3/5 副本），同目录 temp 原子替换，写后逐副本解密回读并再次校验，保留回滚快照，报告受影响 timeline / 副本清单 / 备份路径 / 写盘文件 / 校验结果。
-- 保留未知字段，只改最小已知结构；普通保存不改 content/timeline ID，仅新时间线/新工程对象才生成新 ID 并精确替换。
-- 加密工程需 Windows + 兼容的已装剪映；找不到 DLL 时设 `JIANYING_VIDEOEDITOR_DLL` 指向 `videoeditor.dll`。
-
-深入文档：[references/architecture-and-versioning.md](references/architecture-and-versioning.md)、[references/safe-mutation.md](references/safe-mutation.md)、[references/replica-manifest-and-transactions.md](references/replica-manifest-and-transactions.md)、[references/segment-location-and-timebase.md](references/segment-location-and-timebase.md)、[references/operation-contract.md](references/operation-contract.md)、[references/normalized-model.md](references/normalized-model.md)、[references/audio-track-and-sfx.md](references/audio-track-and-sfx.md)、[references/huazi-combination-import.md](references/huazi-combination-import.md)。
-
-> 内容取舍（该删哪句、花字/卡点/音效选型）不在本层判断；`apply-plan` 只执行经上游评审的语义计划。
-
-## Upstream packaging contract
-
-When an approved packaging plan uses schema `2.0`, treat its subtitle reference, remap status, group layout, and audio evidence as execution inputs only. Do not choose semantic groups, templates, coordinates, or sounds in this layer. Use packaging `prepare` followed by the user's approval of the exact prepared hash and `commit`; the editor transaction API owns backup, clone, decrypt/read-back, replica validation, and rollback reporting.
-
-## Execution-round budget
-
-Keep evidence, planning/review, and write/read-back rounds near a soft budget of 50 tool calls. Save the phase, fingerprint, artifact paths, and pending gates before continuing. Keep case intermediates in workspace `temp/` and requested user-facing files in `outputs/`.
-
-## 🚨 重要开发原则 (CRITICAL DEVELOPER RULES)
-1.  **脚本位置**：**禁止在 Skill 内部目录创建剪辑脚本**。所有的剪辑逻辑实现代码（`.py` 脚本）必须存放在用户当前项目的**根目录**（或子目录，如 `scripts/`），以保持 Skill 库的纯净和可移植性。
-2.  **版本与架构**：
-    - **双平台适配**：已全面支持 MacOS (路径探测/录屏) 与 Windows。
-    - **Auto-healing**：支持 v5.9+ (`draft_info.json`)。若草稿损坏或版本冲突，使用 `overwrite=True` 初始化 `JyProject` 可触发自动修复。
-3.  **配乐选择**：
-    - **简单演示使用默认音乐**。实际项目，应优先检索并推荐 `data/cloud_music_library.csv` 中的相关曲目，或根据视频主题（如“科技”、“温暖”）进行关键词过滤。
-    - 询问用户：“我发现了几首符合主题的云端音乐，要不要试试？（如：`Illuminate` - 科技感）”。
-
-##  规则指南 (Rules)
-
-Read the individual rule files for specific tasks and constraints:
-
-- [rules/setup.md](rules/setup.md) - **Mandatory** initialization code for all scripts.
-- [rules/core.md](rules/core.md) - Core operations: Saving, Exporting, and Draft management.
-- [rules/cli.md](rules/cli.md) - CLI contracts and machine-readable output conventions.
-- [rules/media.md](rules/media.md) - Importing assets & **AI Video Analysis Optimization (30m/360p)**.
-- [rules/text.md](rules/text.md) - Adding Subtitles, Text, and Captions.
-- [rules/keyframes.md](rules/keyframes.md) - **Advanced**: Adding Keyframe animations.
-- [rules/effects.md](rules/effects.md) - Searching for and applying Filters, Effects, and Transitions.
-- [rules/recording.md](rules/recording.md) - **New**: Screen Recording & Smart Zoom automation.
-- [rules/web-vfx.md](rules/web-vfx.md) - Advanced: Web-to-Video generation.
-- [rules/generative.md](rules/generative.md) - Chain of Thought for generative editing.
-- [rules/audio-voice.md](rules/audio-voice.md) - **New**: TTS Voiceover & BGM sourcing.
-
-## 🎯 Agent Quick Routing
-
-- 云端视频 + 云端音乐：`rules/media.md` + `rules/audio-voice.md` -> `examples/cloud_video_music_tts_demo.py`
-- 智能配音与字幕 (Script-to-Video)：`rules/text.md` + `rules/audio-voice.md` -> 核心 API `add_narrated_subtitles`
-- 旁白与字幕对齐：`rules/text.md` + `rules/audio-voice.md` -> `examples/cloud_video_music_tts_demo.py`
-- 录屏与智能变焦：`rules/recording.md` -> `tools/recording/recorder.py`
-- 批量导出/无头导出：`rules/core.md` + `rules/cli.md` -> `examples/robust_auto_export.py`
-- 影视解说生成：`rules/generative.md` -> `scripts/movie_commentary_builder.py`
-
-## 📖 经典示例 (Examples)
-
-Refer to these for complete workflows:
-- [examples/my_first_vlog.py](examples/my_first_vlog.py) - A complete vlog creation demo with background music and animated text.
-- [examples/simple_clip_demo.py](examples/simple_clip_demo.py) - Quick-start tutorial for basic cutting and track management.
-- [examples/compound_clip_demo.py](examples/compound_clip_demo.py) - **New**: Professional nested project (Compound Clip) automation.
-- [examples/cloud_video_music_tts_demo.py](examples/cloud_video_music_tts_demo.py) - Cloud video + cloud BGM + TTS/subtitle alignment.
-- [examples/web_to_video_intro_demo.py](examples/web_to_video_intro_demo.py) - Web-to-Video intro demo (HTML animation -> timeline clip).
-- [examples/robust_auto_export.py](examples/robust_auto_export.py) - Stable export workflow and failure handling.
-- [examples/auto_exposure_align_demo.py](examples/auto_exposure_align_demo.py) - CV-assisted exposure alignment workflow.
-- [examples/video_transcribe_and_match.py](examples/video_transcribe_and_match.py) - **Advanced**: AI-driven workflow (Transcribe Video -> Match B-Roll via AI semantics -> Assemble Draft).
-
-## 🧠 提示词与集成工具 (Prompts & Integrated Tools)
-
-Use these templates and scripts for complex tasks:
-- **Asset Search**: Find filters, transitions, and animations by Chinese/English name:
-  ```bash
-  python <SKILL_ROOT>/scripts/asset_search.py "复古" -c filters
-  ```
-- **Movie Commentary Builder**: Generate 60s commentary videos from a storyboard JSON:
-  ```bash
-  python <SKILL_ROOT>/scripts/movie_commentary_builder.py --video "video.mp4" --json "storyboard.json"
-  ```
-- **Sync Native Assets**: Import your favorited/played BGM/Styles from JianYing App to the Skill:
-  ```bash
-  python <SKILL_ROOT>/scripts/sync_jy_assets.py
-  # Index cloud materials from your existing drafts
-  python <SKILL_ROOT>/scripts/build_cloud_music_library.py
-  python <SKILL_ROOT>/scripts/build_cloud_text_styles_library.py
-  ```
-- **README to Tutorial**: Convert a project's README.md into a full installation tutorial video script:
-  - Read prompt: `prompts/readme_to_tutorial.md`
-  - Inject content into `{{README_CONTENT}}` variable
-- **Screen Recorder & Smart Zoom**: Record your screen and auto-apply zoom keyframes:
-  ```bash
-  python <SKILL_ROOT>/tools/recording/recorder.py
-  # Web preview capture (high performance)
-  python <SKILL_ROOT>/scripts/web_recorder.py --url "http://localhost:3000" --duration 5
-  # Or apply zoom to existing video:
-  python <SKILL_ROOT>/scripts/jy_wrapper.py apply-zoom --name "Project" --video "v.mp4" --json "e.json"
-  ```
-- **Draft Inspector**: Examine draft structure and metadata (v5.9+ support):
-  ```bash
-  python <SKILL_ROOT>/scripts/draft_inspector.py list --limit 20
-  python <SKILL_ROOT>/scripts/draft_inspector.py summary --name "DraftName"
-  ```
-- **Auto Exporter**: Headless export of a draft to MP4/SRT:
-  ```bash
-  python <SKILL_ROOT>/scripts/auto_exporter.py "DraftName" "output.mp4" --res 1080 --fps 60
-  # For SRT only:
-  python <SKILL_ROOT>/scripts/jy_wrapper.py export-srt --name "DraftName"
-  ```
-  Note: MP4 auto export uses Windows UI Automation. On macOS, generate the draft and export it manually from JianYing.
-- **Template Clone & Replacer**: 安全克隆模板并批量替换物料 (防止损坏原模板):
-  ```bash
-  # 克隆模板生成新项目
-  python <SKILL_ROOT>/scripts/jy_wrapper.py clone --template "酒店模板" --name "客户A_副本"
-  ```
-- **API Validator**: Run a quick diagnostic of your environment:
-  ```bash
-  python <SKILL_ROOT>/scripts/api_validator.py
-  ```
-
-## 🚀 快速开始示例
+### 2.1 读取与守卫 (`jianying_project.py`)
 
 ```python
-import os
 import sys
+from pathlib import Path
+sys.path.insert(0, str(Path.home() / ".agents" / "skills" / "jianying-editor-skill" / "scripts"))
 
-# 1. 环境初始化 (必须同步到脚本开头，支持 Win/Mac)
-current_dir = os.path.dirname(os.path.abspath(__file__))
-env_root = os.getenv("JY_SKILL_ROOT", "").strip()
-# 探测 Skill 路径 (支持 Antigravity, Trae, Claude 等)
-skill_root = next((p for p in [
-    env_root,
-    os.path.join(current_dir, ".agents", "skills", "jianying-editor"),
-    os.path.join(current_dir, ".agent", "skills", "jianying-editor"),
-    os.path.join(current_dir, ".trae", "skills", "jianying-editor"),
-    os.path.join(current_dir, ".claude", "skills", "jianying-editor"),
-    os.path.join(current_dir, "skills", "jianying-editor"),
-    os.path.abspath(".agents/skills/jianying-editor"),
-    os.path.abspath(".agent/skills/jianying-editor"),
-    os.path.abspath(".trae/skills/jianying-editor"),
-    os.path.abspath(".claude/skills/jianying-editor"),
-    os.path.abspath("skills/jianying-editor"),
-    os.path.dirname(current_dir)
-] if p and os.path.exists(os.path.join(p, "scripts", "jy_wrapper.py"))), None)
+import jianying_project as jp
+import jy_ops
+import media_stage
 
-if not skill_root: raise ImportError("Could not find jianying-editor skill root.")
-sys.path.insert(0, os.path.join(skill_root, "scripts"))
-from jy_wrapper import JyProject
-
-if __name__ == "__main__":
-    # 2. 初始化工程 (支持 v5.9+ 及自修复)
-    project = JyProject("New AI Video", overwrite=True)
-    assets_dir = os.path.join(skill_root, "assets")
-
-    # 3. 智能配音与字幕 (One-click Script-to-Video)
-    project.add_narrated_subtitles(
-        text="欢迎使用剪映自动化 Skill。这是一个全面适配 MacOS 的进阶版本。",
-        speaker="zh_female_xiaopengyou"
-    )
-
-    # 4. 导入额外素材
-    project.add_media_safe(os.path.join(assets_dir, "video.mp4"), "0s")
-    project.add_media_safe(os.path.join(assets_dir, "audio.mp3"), "0s", track_name="Audio")
-
-    # 5. 添加带动画的标题
-    project.add_text_simple("剪映自动化开启", start_time="1s", duration="3s", anim_in="复古打字机")
-
-    project.save()
+p = jp.JianyingProject(r"<草稿根>\<草稿名>")
+guard = p.check_write_guard()          # .locked 直接抛 RuntimeError；进程运行返回 guard["note"]
+entries = p.timeline_entries()         # [{"id", "name", ...}]
+v = p.decode(p.content_path(entries[0]["id"])).value
 ```
 
-## 🛠️ 初始化与项目规范 (Initialization & Project Rules)
+### 2.2 高频结构操作 (`jy_ops.py`)
 
-在初始化 `JyProject` 时，请务必根据主视频素材的比例设置分辨率。**默认值为横屏 (1920x1080)**。
+- **裁剪重排**：`new_v = jy_ops.apply_keep_blocks(v, [(start_us, end_us), ...])`
+  - 按保留区间切片主视频轨（及起止一致的主音频轨），按各自 `speed` 重算 `source_timerange`，将 `target_timerange` 从 `0` 连续重排并更新 `duration`。
+  - 对应 CLI：`PYTHONUTF8=1 python scripts/jy_ops.py keep-blocks --draft "<草稿>" --timeline "<时间线>" --blocks "0:2000000,5000000:8000000" [--apply]`（默认 dry-run）。
+- **干净段构造与材质暂存**：`build_video_segment`、`build_audio_segment`（默认 `type="music"`，严禁写 `"audio"`/`"local"`）、`build_text_segment`、`leading_silence_us`。
+- **复刻参考标题样式**：`clone_text_track_from_reference(ref_v, target_v, text)`（四类 UUID 全换、样式区间同步为 `[0, len(text)]`、时长按目标时间线自身 `duration`）。
+- **改文本同步样式区间**：`set_text_material_text(material, text)`（同时同步 `content` JSON 内层和顶层 `styles[].range` 为 `[0, len(text)]`，`\n` 计入长度）。
+- **挂载转场**：`attach_transition(v, seg, effect_id="...", name="叠化", duration_us=500000, is_overlap=True)`。
+- **快照双保险写回**：`jy_ops.write_with_snapshot(p, draft_root, [(tid, value), ...])`（先全量 `validate_content`，再整草稿快照 `<draft>_bak_<ts>`，逐条 `_write_content` + `verify_on_disk` SHA-256 复核）。
+- **抽无字封面**：`estimate_main_end_us` + `pick_cover`（默认跳过带平台标签的顶层搬运片、按 `render_index` 优先底层素材轨）+ `rotation_to_cv2` + `safe_imwrite`（用 `cv2.imencode` 避开中文路径静默失败）。
 
-### 🚨 脚本存放位置规范
-**禁止在 Skill 安装目录下创建你的业务剪辑脚本**。
-- **正确做法**：将你的剪辑 Python 脚本放在项目的根目录。
-- **原因**：Skill 目录应该只包含工具集源码，便于后续 `git pull` 升级。业务代码混入会导致版本管理混乱。
+---
+
+## 3. 参考资料与单元测试
+
+- 段结构与辅助材质 stub 模板：[references/material-structures.md](references/material-structures.md)
+- `pyJianYingDraft` 可用资产枚举与接口参考：[references/AVAILABLE_ASSETS.md](references/AVAILABLE_ASSETS.md)
+- 运行全量单元测试：
+  ```powershell
+  $env:PYTHONUTF8="1"; python -m pytest C:\Users\Admin\.agents\skills\jianying-editor-skill\tests -v
+  ```
